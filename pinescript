@@ -1,0 +1,450 @@
+//@version=6
+indicator(title             = "Malloy Labs · Kyle's Lambda  v4.1",
+          shorttitle        = "ML·λ",
+          overlay           = false,
+          format            = format.price,
+          precision         = 2,
+          max_lines_count   = 100,
+          max_labels_count  = 200,
+          max_boxes_count   = 100)
+
+// ════════════════════════════════════════════════════════════════════════
+//
+//   M A L L O Y   L A B S   ·   K Y L E ' S   L A M B D A   v4.1
+//   ─────────────────────────────────────────────────────────────────
+//
+//   v1 was the regime read. v4.1 is the trading framework.
+//
+//   What v4.1 adds
+//   ──────────────
+//     • Climax detection. Pivot highs and lows during fragile regime
+//       are labeled on the price chart — the microstructure tell that
+//       the move is happening on disappearing depth.
+//
+//     • Bar coloring. Price candles tinted by regime so you read state
+//       without looking down. Subtle by default.
+//
+//     • Multi-timeframe confluence. Three configurable HTF lambda
+//       regimes in the readout. When all three agree on FRAGILE, the
+//       signal is structural, not local. Dedicated alert.
+//
+//     • Persistence tracking. Bars-in-current-regime counter. Filters
+//       one-bar noise spikes; fires "sustained fragile" alerts.
+//
+//     • λ-adjusted ATR & size factor. Stop distance and position size
+//       conditioned on current regime — wider stops + smaller size in
+//       thin tape, tighter stops + normal size in deep tape.
+//
+//     • Expanded readout panel. Bloomberg-style dashboard. Everything
+//       you need is one glance away.
+//
+//   What v4.1 still is not
+//   ──────────────────────
+//     Not an entry signal. Not a buy/sell arrow. Not a forecast. The
+//     decision is still yours; this is the regime context that makes
+//     your decision better.
+//
+//   Foundational references
+//   ───────────────────────
+//     Kyle, A.S. (1985). Continuous Auctions and Insider Trading.
+//       Econometrica 53(6), 1315–1335.
+//     Easley, D., López de Prado, M., O'Hara, M. (2012). Flow Toxicity
+//       and Liquidity in a High-Frequency World. RFS 25(5), 1457–1493.
+//     Goyenko, R., Holden, C., Trzcinka, C. (2009). Do Liquidity
+//       Measures Measure Liquidity? JFE 92(2), 153–181.
+//
+//                                                       malloylabs.net
+// ════════════════════════════════════════════════════════════════════════
+
+
+// ─── INPUTS ─────────────────────────────────────────────────────────────
+
+gL = "λ Estimation"
+windowLen = input.int(50, "Regression Window  N (bars)",
+     minval = 10, maxval = 500, group = gL,
+     tooltip = "Bars used in the rolling OLS slope estimate of λ. 50 is the academic default; 30 is more reactive.")
+sigmaLen  = input.int(20, "BVC Volatility Window",
+     minval = 5,  maxval = 100, group = gL,
+     tooltip = "Rolling stdev window for Bulk Volume Classification. Should be ≤ regression window.")
+
+gR = "Regime Mapping"
+pctLen     = input.int(180, "Distribution Window (bars)",
+     minval = 20, maxval = 2000, group = gR,
+     tooltip = "Lookback for percentile ranking. 180 ≈ 30d on 4h, 720 ≈ 30d on 1h, 30 ≈ 30d on 1D.")
+thrDeep    = input.int(25, "Deep-book threshold (pct)",  minval = 5,  maxval = 49, group = gR)
+thrThin    = input.int(75, "Thin threshold (pct)",        minval = 51, maxval = 89, group = gR)
+thrFragile = input.int(90, "Fragile threshold (pct)",     minval = 80, maxval = 99, group = gR)
+
+gM = "Multi-Timeframe Confluence"
+showMTF = input.bool(true, "Enable MTF readout", group = gM)
+htf1    = input.timeframe("60",  "Timeframe 1", group = gM)
+htf2    = input.timeframe("240", "Timeframe 2", group = gM)
+htf3    = input.timeframe("D",   "Timeframe 3", group = gM)
+
+gC = "Climax Detection"
+showClimax = input.bool(true, "Mark fragile-regime pivots on price chart", group = gC,
+     tooltip = "Labels appear at pivot highs/lows that occurred while λ was in fragile regime — a tell that the extreme is forming on thinning conviction.")
+pivotLen   = input.int(5, "Pivot Lookback / Lookforward",  minval = 2, maxval = 20, group = gC,
+     tooltip = "Bars on each side required to confirm a pivot. Higher = fewer, more significant pivots.")
+
+gP = "Regime Persistence"
+sustainBars = input.int(4, "Bars required for sustained-regime alert",
+     minval = 2, maxval = 20, group = gP,
+     tooltip = "Number of consecutive bars in fragile regime before the sustained-fragile alert fires. Filters one-bar noise spikes.")
+
+gA = "Sizing & ATR"
+showSizing = input.bool(true, "Compute λ-adjusted ATR & size factor", group = gA)
+atrLen     = input.int(14, "ATR Window", minval = 5, maxval = 100, group = gA)
+
+gB = "Chart Coloring"
+showBarColor = input.bool(true, "Tint price bars by regime", group = gB,
+     tooltip = "Subtle background tint applied to price candles. Off in normal/tightening regimes; tints only in deep, thin, and fragile.")
+
+gS = "Pane Style"
+showFill   = input.bool(true, "Area fill below percentile line", group = gS)
+showWarn   = input.bool(true, "Tint pane background on warn",    group = gS)
+showPanel  = input.bool(true, "Show readout panel",              group = gS)
+showXfers  = input.bool(true, "Mark regime transitions in pane", group = gS)
+
+
+// ─── PALETTE  (lilac + black, no royal purple) ──────────────────────────
+cInk      = #0A0A0F
+cDeep     = #5A4A6E
+cMid      = #9F7AB5
+cBase     = #C8A2C8
+cLight    = #DCC6E0
+cFragile  = #E0B0FF
+cBone     = #E8E4EC
+cDim      = #6E5A85
+
+
+// ─── FUNCTIONS ──────────────────────────────────────────────────────────
+
+// Standard normal CDF via Abramowitz & Stegun 26.2.17 (5-term, ~7.5e-8)
+normCDF(float x) =>
+    a1 =  0.319381530
+    a2 = -0.356563782
+    a3 =  1.781477937
+    a4 = -1.821255978
+    a5 =  1.330274429
+    L = math.abs(x)
+    k = 1.0 / (1.0 + 0.2316419 * L)
+    pdf = (1.0 / math.sqrt(2.0 * math.pi)) * math.exp(-0.5 * L * L)
+    poly = a1*k + a2*k*k + a3*k*k*k + a4*k*k*k*k + a5*k*k*k*k*k
+    w = 1.0 - pdf * poly
+    x < 0 ? 1.0 - w : w
+
+// Regime label for any percentile value (handles na)
+regimeOf(float p) =>
+    if na(p)
+        "—"
+    else if p < thrDeep
+        "DEEP BOOK"
+    else if p < 50
+        "NORMAL"
+    else if p < thrThin
+        "TIGHTENING"
+    else if p < thrFragile
+        "THIN"
+    else
+        "FRAGILE"
+
+// Regime color for any percentile value (handles na)
+regimeColorOf(float p) =>
+    if na(p)
+        cMid
+    else if p < thrDeep
+        cDeep
+    else if p < 50
+        cMid
+    else if p < thrThin
+        cBase
+    else if p < thrFragile
+        cLight
+    else
+        cFragile
+
+
+// ─── CORE: BVC, λ, PERCENTILE ───────────────────────────────────────────
+ret     = ta.change(math.log(close))
+sigma   = ta.stdev(ret, sigmaLen)
+zScore  = sigma > 0 ? ret / sigma : 0.0
+buyFrac = normCDF(zScore)
+Q       = volume * (2.0 * buyFrac - 1.0)         // signed volume
+dP      = ta.change(close)                        // price change
+
+PQ        = dP * Q
+Q2        = Q  * Q
+sumPQ     = math.sum(PQ, windowLen)
+sumQ2     = math.sum(Q2, windowLen)
+lambda    = sumQ2 > 0 ? sumPQ / sumQ2 : 0.0
+lambdaMag = math.abs(lambda)
+
+pct         = ta.percentrank(lambdaMag, pctLen)
+regime      = regimeOf(pct)
+regimeColor = regimeColorOf(pct)
+
+
+// ─── PERSISTENCE — bars in current regime ───────────────────────────────
+var int regimeBars = 0
+regimeBars := regime == regime[1] ? regimeBars + 1 : 1
+
+
+// ─── CLIMAX DETECTION  (fragile-regime pivots on price chart) ───────────
+// Pivot is confirmed `pivotLen` bars after it occurred. The regime check
+// is also referenced `pivotLen` bars back to evaluate λ at the pivot bar.
+priceHigh = ta.pivothigh(high, pivotLen, pivotLen)
+priceLow  = ta.pivotlow(low,  pivotLen, pivotLen)
+
+climaxHigh = showClimax and not na(priceHigh) and pct[pivotLen] >= thrFragile
+climaxLow  = showClimax and not na(priceLow)  and pct[pivotLen] >= thrFragile
+
+if climaxHigh
+    label.new(bar_index - pivotLen, high[pivotLen],
+         text          = "λ fragile",
+         style         = label.style_label_down,
+         color         = color.new(cFragile, 15),
+         textcolor     = cInk,
+         size          = size.tiny,
+         force_overlay = true)
+
+if climaxLow
+    label.new(bar_index - pivotLen, low[pivotLen],
+         text          = "λ fragile",
+         style         = label.style_label_up,
+         color         = color.new(cFragile, 15),
+         textcolor     = cInk,
+         size          = size.tiny,
+         force_overlay = true)
+
+
+// ─── MULTI-TIMEFRAME CONFLUENCE ─────────────────────────────────────────
+// Pulls λ-percentile from three higher timeframes and resolves each into
+// a regime. Confluence (all three fragile) is the structural signal.
+htfPct1 = showMTF ? request.security(syminfo.tickerid, htf1, pct,
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off) : float(na)
+htfPct2 = showMTF ? request.security(syminfo.tickerid, htf2, pct,
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off) : float(na)
+htfPct3 = showMTF ? request.security(syminfo.tickerid, htf3, pct,
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off) : float(na)
+
+htfReg1 = regimeOf(htfPct1)
+htfReg2 = regimeOf(htfPct2)
+htfReg3 = regimeOf(htfPct3)
+
+mtfHasData    = showMTF and not na(htfPct1) and not na(htfPct2) and not na(htfPct3)
+mtfFragileAll = mtfHasData and htfPct1 >= thrFragile and htfPct2 >= thrFragile and htfPct3 >= thrFragile
+
+
+// ─── λ-ADJUSTED ATR & POSITION-SIZE FACTOR ──────────────────────────────
+// ATR scales linearly with regime: 0.7× at deepest book, 1.5× at fragile.
+// Size factor inverts: bigger when book is deep, smaller when thin.
+atrVal      = ta.atr(atrLen)
+atrMult     = 0.7 + (pct / 100.0) * 0.8
+atrAdjusted = atrVal * atrMult
+sizeFactor  = math.max(0.3, 1.5 - (pct / 100.0))
+
+
+// ─── PANE PLOTS ─────────────────────────────────────────────────────────
+hline(thrDeep,    "Deep",    color = color.new(cDeep,    50), linestyle = hline.style_dotted)
+hline(50,         "Median",  color = color.new(cMid,     50), linestyle = hline.style_dashed)
+hline(thrThin,    "Thin",    color = color.new(cBase,    40), linestyle = hline.style_dotted)
+hline(thrFragile, "Fragile", color = color.new(cFragile, 30), linestyle = hline.style_solid, linewidth = 1)
+
+pctLine  = plot(pct, title = "λ Percentile", color = regimeColor, linewidth = 2)
+zeroLine = plot(0,   title = "baseline",     color = color.new(cInk, 100), display = display.none)
+
+fill(pctLine, zeroLine,
+     color = showFill ? color.new(regimeColor, 88) : na,
+     title = "Area")
+
+warnTint = if not showWarn
+    color(na)
+else if pct >= thrFragile
+    color.new(cFragile, 84)
+else if pct >= thrThin
+    color.new(cBase, 92)
+else
+    color(na)
+bgcolor(warnTint, title = "Warning tint")
+
+
+// ─── REGIME-TRANSITION MARKERS ──────────────────────────────────────────
+enterFragile = showXfers and ta.crossover(pct,  thrFragile)
+exitFragile  = showXfers and ta.crossunder(pct, thrFragile)
+enterDeep    = showXfers and ta.crossunder(pct, thrDeep)
+
+plotshape(enterFragile ? thrFragile : na,
+     title = "→ Fragile", style = shape.diamond,
+     location = location.absolute, color = cFragile, size = size.tiny)
+
+plotshape(exitFragile ? thrFragile : na,
+     title = "← Fragile", style = shape.diamond,
+     location = location.absolute, color = color.new(cFragile, 50), size = size.tiny)
+
+plotshape(enterDeep ? thrDeep : na,
+     title = "→ Deep",    style = shape.circle,
+     location = location.absolute, color = cDeep, size = size.tiny)
+
+
+// ─── BAR COLORING ON PRICE CHART ────────────────────────────────────────
+// Subtle. Off in normal/tightening regimes (where most bars live) so the
+// chart stays readable. Tints only appear when regime is meaningful.
+barTint = if not showBarColor
+    color(na)
+else if pct >= thrFragile
+    color.new(cFragile, 50)
+else if pct >= thrThin
+    color.new(cBase, 65)
+else if pct < thrDeep
+    color.new(cDeep, 55)
+else
+    color(na)
+barcolor(barTint, title = "Regime bar tint")
+
+
+// ─── ENHANCED READOUT PANEL ─────────────────────────────────────────────
+var table panel = table.new(
+     position     = position.top_right,
+     columns      = 2,
+     rows         = 14,
+     bgcolor      = color.new(cInk, 10),
+     border_color = color.new(cMid, 50),
+     border_width = 1,
+     frame_color  = color.new(cMid, 40),
+     frame_width  = 1)
+
+if showPanel and barstate.islast
+    bg = color.new(cInk, 0)
+
+    // Header
+    table.cell(panel, 0, 0, "MALLOY LABS · λ",
+         text_color = cBase, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 0, "v4.1",
+         text_color = color.new(cMid, 30), text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_right)
+
+    // Divider
+    table.cell(panel, 0, 1, "─────────────",
+         text_color = color.new(cDim, 30), text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 1, "",
+         text_color = cMid, text_size = size.tiny, bgcolor = bg)
+
+    // Core regime block
+    table.cell(panel, 0, 2, "regime",
+         text_color = cMid, text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 2, regime,
+         text_color = regimeColor, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+    table.cell(panel, 0, 3, "percentile",
+         text_color = cMid, text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 3, str.tostring(pct, "#.0") + " / 100",
+         text_color = cBone, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+    table.cell(panel, 0, 4, "persistence",
+         text_color = cMid, text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 4, str.tostring(regimeBars) + (regimeBars == 1 ? " bar" : " bars"),
+         text_color = cBone, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+    table.cell(panel, 0, 5, "|λ̂|",
+         text_color = cMid, text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 5, str.tostring(lambdaMag, "#.######"),
+         text_color = cBone, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+    // MTF section
+    table.cell(panel, 0, 6, "─── MTF ──────",
+         text_color = color.new(cDim, 30), text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 6, mtfFragileAll ? "ALL FRAGILE" : "",
+         text_color = mtfFragileAll ? cFragile : cMid, text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_right)
+
+    table.cell(panel, 0, 7, showMTF ? htf1 : "(disabled)",
+         text_color = showMTF ? cMid : color.new(cMid, 50), text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 7, showMTF ? htfReg1 : "",
+         text_color = showMTF ? regimeColorOf(htfPct1) : cBone, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+    table.cell(panel, 0, 8, showMTF ? htf2 : "",
+         text_color = cMid, text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 8, showMTF ? htfReg2 : "",
+         text_color = showMTF ? regimeColorOf(htfPct2) : cBone, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+    table.cell(panel, 0, 9, showMTF ? htf3 : "",
+         text_color = cMid, text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 9, showMTF ? htfReg3 : "",
+         text_color = showMTF ? regimeColorOf(htfPct3) : cBone, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+    // Sizing section
+    table.cell(panel, 0, 10, "─── SIZING ───",
+         text_color = color.new(cDim, 30), text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 10, "",
+         text_color = cMid, text_size = size.tiny, bgcolor = bg)
+
+    table.cell(panel, 0, 11, showSizing ? "ATR(" + str.tostring(atrLen) + ")" : "(disabled)",
+         text_color = showSizing ? cMid : color.new(cMid, 50), text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 11, showSizing ? str.tostring(atrVal, "#.##") : "",
+         text_color = cBone, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+    table.cell(panel, 0, 12, showSizing ? "λ-adj ATR" : "",
+         text_color = cMid, text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 12, showSizing ? str.tostring(atrAdjusted, "#.##") : "",
+         text_color = cLight, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+    table.cell(panel, 0, 13, showSizing ? "size factor" : "",
+         text_color = cMid, text_size = size.tiny,
+         bgcolor = bg, text_halign = text.align_left)
+    table.cell(panel, 1, 13, showSizing ? str.tostring(sizeFactor, "#.00") + "x" : "",
+         text_color = regimeColor, text_size = size.small,
+         bgcolor = bg, text_halign = text.align_right)
+
+
+// ─── ALERTS ─────────────────────────────────────────────────────────────
+
+alertcondition(ta.crossover(pct, thrThin),
+     title   = "λ → THIN",
+     message = "ML·λ — book thinning on {{ticker}} {{interval}}. Crossed thin threshold. Size discipline.")
+
+alertcondition(ta.crossover(pct, thrFragile),
+     title   = "λ → FRAGILE",
+     message = "ML·λ — FRAGILE regime on {{ticker}} {{interval}}. Cascade-prone tape. Reduce or skip.")
+
+alertcondition(ta.crossunder(pct, thrDeep),
+     title   = "λ → DEEP",
+     message = "ML·λ — deep book on {{ticker}} {{interval}}. Mean-reversion friendly; breakouts grind.")
+
+alertcondition(regime == "FRAGILE" and regimeBars == sustainBars,
+     title   = "λ → FRAGILE (sustained)",
+     message = "ML·λ — FRAGILE regime sustained on {{ticker}} {{interval}}. Structural illiquidity, not noise.")
+
+alertcondition(climaxHigh,
+     title   = "λ climax HIGH",
+     message = "ML·λ — fragile-regime pivot HIGH on {{ticker}} {{interval}}. Distribution risk into the high.")
+
+alertcondition(climaxLow,
+     title   = "λ climax LOW",
+     message = "ML·λ — fragile-regime pivot LOW on {{ticker}} {{interval}}. Capitulation pivot — watch for reversal.")
+
+alertcondition(mtfFragileAll,
+     title   = "λ → MTF FRAGILE",
+     message = "ML·λ — all three timeframes fragile on {{ticker}}. Multi-TF illiquidity confluence. Structural risk.")
